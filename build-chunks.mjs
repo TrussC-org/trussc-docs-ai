@@ -22,14 +22,16 @@ const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g
 const descBlock = (o) => (o.desc ? [o.desc] : []);
 
 // Split markdown into [{crumb, text}] by ## / ### headings (### nested under its ##
-// as "H2 > H3"). Content before the first heading is dropped (same as the original).
-function splitHeadings(md, { maxSections = Infinity, onOverflow = () => {} } = {}) {
+// as "H2 > H3"). Opt in to #### for "H2 > H3 > H4" migration topics.
+// Content before the first heading is dropped (same as the original).
+function splitHeadings(md, { splitH4 = false, maxSections = Infinity, onOverflow = () => {} } = {}) {
     const out = [];
-    let h2 = '', cur = null;
+    let h2 = '', h3 = '', cur = null;
     const flush = () => {
-        if (cur && cur.body.join('\n').trim()) {
-            const crumb = cur.h2 && cur.h2 !== cur.heading ? `${cur.h2} > ${cur.heading}` : cur.heading;
-            out.push({ crumb, text: cur.body.join('\n').trim() });
+        const text = cur?.body.join('\n').trim();
+        // Empty groups, rules and comments are not useful migration intro cards.
+        if (text && (!splitH4 || /[\p{L}\p{N}]/u.test(text.replace(/<!--[\s\S]*?-->/g, '')))) {
+            out.push({ crumb: cur.crumb, text });
         }
         cur = null;
     };
@@ -38,11 +40,16 @@ function splitHeadings(md, { maxSections = Infinity, onOverflow = () => {} } = {
     for (const match of md.matchAll(/[^\n]*(?:\n|$)/g)) {
         const line = match[0].replace(/\n$/, '');
         const m2 = /^## (.+)/.exec(line), m3 = /^### (.+)/.exec(line);
-        if (m2 || m3) {
+        const m4 = splitH4 && /^#### (.+)/.exec(line);
+        if (m2 || m3 || m4) {
             flush();
             if (out.length >= maxSections) { onOverflow(); return out; }
-            if (m2) h2 = clean(m2[1]);
-            cur = { h2, heading: m2 ? h2 : clean(m3[1]), body: [] };
+            if (m2) { h2 = clean(m2[1]); h3 = ''; }
+            if (m3) h3 = clean(m3[1]);
+            const heading = m2 ? h2 : m3 ? h3 : clean(m4[1]);
+            const crumb = m4 ? [h2, h3, heading].filter(Boolean).join(' > ')
+                : h2 && h2 !== heading ? `${h2} > ${heading}` : heading;
+            cur = { crumb, body: [] };
         }
         else if (cur) cur.body.push(line);
     }
@@ -74,19 +81,19 @@ const DOC_FILES = [
     [['guides/AI_AUTOMATION.md', 'AI_AUTOMATION.md'], 'AI Automation (MCP)'],
     [['guides/INSTALLATION_WINDOWS.md', 'INSTALLATION_WINDOWS.md'], 'Installation (Windows)'],
     [['ROADMAP.md'], 'Roadmap'],
-    [['guides/MIGRATION_0_8.md', 'MIGRATION_0_8.md'], 'Migrating to v0.8'],
+    [['guides/MIGRATION_0_9.md'], 'Migrating to v0.9.0', { splitH4: true }],
     [['guides/DEBUGGING.md'], 'Debugging'],
     [['RECIPES.md'], 'Recipes'],
 ];
 function chunkDocs(docsDir) {
     if (!existsSync(docsDir)) return [];
     const chunks = [];
-    for (const [candidates, label] of DOC_FILES) {
+    for (const [candidates, label, options] of DOC_FILES) {
         // Prefer the new layout, with the old layout as a fallback.
         const paths = candidates.map(rel => join(docsDir, rel));
         const path = paths.find(path => existsSync(path));
         if (!path) throw new Error(`Missing doc "${label}"; tried: ${paths.join(', ')}`);
-        for (const { crumb, text } of splitHeadings(readFileSync(path, 'utf8'))) {
+        for (const { crumb, text } of splitHeadings(readFileSync(path, 'utf8'), options)) {
             const title = `${label} > ${crumb}`;
             chunks.push({ id: 'doc:' + slug(label + ' ' + crumb), source: 'for-ai', lang: 'common', title, text: `# ${title}\n\n${text}` });
         }

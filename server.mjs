@@ -215,9 +215,13 @@ export const server = createServer(async (req, res) => {
         }
 
         const rawQuestion = typeof body.question === 'string' ? body.question : '';
+        const validTurn = h => h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string';
         // Bound (security): retain six recent history turns. Overflow drops older turns and is not counted.
-        const history = Array.isArray(body.history) ? body.history.slice(-6).filter(h =>
-            h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string') : [];
+        const history = Array.isArray(body.history) ? body.history.slice(-6).filter(validTurn) : [];
+        // Bound (security): up to 34 older entries are kept, back to the newest one over 8000 UTF-16 code units; rag.mjs
+        // passes Haiku at most 20 entries by length and the local fallback what fits. Overflow drops older entries and is not counted.
+        let older = Array.isArray(body.history) && body.history.length > 6 ? body.history.slice(-40, -6).filter(validTurn) : [];
+        older = older.slice(older.findLastIndex(h => h.content.length > 8000) + 1);
         // Bound (security): question and each retained history entry allow 8000 UTF-16 code units. Overflow rejects with 400 and is counted.
         if (rawQuestion.length > 8000 || history.some(h => h.content.length > 8000)) {
             record({ errorReason: 'input-fields', errorClass: 'Error' });
@@ -282,7 +286,7 @@ export const server = createServer(async (req, res) => {
                 let retrieved = [], links = [], corrected = false, answerText = '', finalStats = {};
                 // Generation opts are allowlisted as { ip }; never forward request knobs.
                 // fillerTokens/thinkingBudget belong only to in-process offline callers.
-                for await (const ev of answerStream(question, history, page, pinned, undefined, { ip })) {
+                for await (const ev of answerStream(question, [...older, ...history], page, pinned, undefined, { ip })) {
                     if (ev.type === 'meta') {
                         retrieved = ev.retrieved; links = ev.links;
                         send('sources', sources(retrieved));

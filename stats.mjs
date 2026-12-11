@@ -265,10 +265,10 @@ export function logStat(rec) {
 
 // Explicit fields keep upstream response objects and credentials out of stats.
 export function pipelineStat(result = {}) {
-  const { path, reason, rounds = 0, queries = [], exists, jevMs = 0, haikuMs = 0, haikuCalls = 0, jevEstimatedTokens = 0, retrievals, traces = [], errorClass, idOnlyCards = [], idOnlyCardsTotal = 0, estInputTokens = [] } = result;
+  const { path, reason, localFallback = null, rounds = 0, queries = [], exists, jevMs = 0, haikuMs = 0, haikuCalls = 0, jevEstimatedTokens = 0, retrievals, traces = [], errorClass, idOnlyCards = [], idOnlyCardsTotal = 0, estInputTokens = [] } = result;
   const jevUsage = retrievals?.length ? retrievals.map(r => r.jevTokens ?? r.jevEstimatedTokens) : [result.jevTokens ?? result.jevEstimatedTokens];
   const jevTokens = jevUsage.every(n => tokenCount(n) !== null) ? jevUsage.reduce((a, b) => a + b, 0) : null;
-  return { idOnlyCards, idOnlyCardsTotal, estInputTokens, path, fallbackReason: reason, rounds, queries, exists, jevMs, haikuMs, haikuCalls, jevEstimatedTokens,
+  return { idOnlyCards, idOnlyCardsTotal, estInputTokens, path, fallbackReason: reason, localFallback, rounds, queries, exists, jevMs, haikuMs, haikuCalls, jevEstimatedTokens,
     haiku: { in: tokenCount(result.inputTokens), out: tokenCount(result.outputTokens), thinking: haikuCalls ? tokenCount(result.thinkingTokens) : null }, jevTokens,
     ...(errorClass ? { errorClass } : {}), ...(retrievals ? { retrievals: retrievals.map((info, i) => ({ ...info,
       ...(traces[i]?.tool ? { tool: traces[i].tool } : {}),

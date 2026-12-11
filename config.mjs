@@ -65,6 +65,13 @@ export const THINK = process.env.THINK === '1';
 export const GEN_BACKEND = process.env.GEN_BACKEND || 'ollama';
 export const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || '';
 export const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5';
+// Local fallback for 'anthropic': a failed Haiku answer is redone with the local model
+// (one pass, no extra searches, lower quality). After LOCAL_FALLBACK_AFTER failures in
+// a row, Haiku is skipped for LOCAL_FALLBACK_REST_MS. LOCAL_FALLBACK=0 turns it off.
+export const LOCAL_FALLBACK = process.env.LOCAL_FALLBACK !== '0';
+export const LOCAL_FALLBACK_AFTER = numberEnv('LOCAL_FALLBACK_AFTER', 3, { integer: true });
+export const LOCAL_FALLBACK_REST_MS = numberEnv('LOCAL_FALLBACK_REST_MS', 300000);
+export const LOCAL_TIMEOUT_MS = numberEnv('LOCAL_TIMEOUT_MS', 120000);
 
 // Base URL for "see also" reference links. '' = site-relative (once embedded in
 // trussc.org). Default to the live site so the standalone demo's links are clickable.

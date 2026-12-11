@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createSymbolChecker, noSymbolFact, relatedCandidates, buildRelatedList, TOOLS, searchInput, getInput, formatSearchResults, formatResults, formatGetResults } from './mcp-core.mjs';
 import { selectCards, stateTokens, perQuestionTokens } from './jev.mjs';
 import { JEV_POOL_TOKENS, JEV_TOKENS_PER_CHAR, JEV_SEARCH_HINT_BELOW, RETRIEVAL, MAX_SEARCH_ROUNDS, HAIKU_TIMEOUT_MS, HAIKU_MAX_RESPONSE_BYTES, HAIKU_CARD_CHARS, HAIKU_MAX_INPUT_TOKENS, HAIKU_EFFORT, HAIKU_THINKING, EFFORT_LEVELS, HAIKU_ADAPTIVE_MAX_TOKENS, transportClass } from './config.mjs';
-import { OLLAMA, GEN_MODEL, EMBED_MODEL, EMBEDDED, TOP_K, PIN_K, HYBRID, RRF_K, RERANK, RERANK_URL, RERANK_CANDIDATES, RERANK_TIMEOUT_MS, REF_BASE, NUM_CTX, EMBED_ON_CPU, THINK, KEEP_ALIVE, GEN_BACKEND, ANTHROPIC_KEY, ANTHROPIC_MODEL } from './config.mjs';
+import { OLLAMA, GEN_MODEL, EMBED_MODEL, EMBEDDED, TOP_K, PIN_K, HYBRID, RRF_K, RERANK, RERANK_URL, RERANK_CANDIDATES, RERANK_TIMEOUT_MS, REF_BASE, NUM_CTX, EMBED_ON_CPU, THINK, KEEP_ALIVE, GEN_BACKEND, ANTHROPIC_KEY, ANTHROPIC_MODEL, LOCAL_FALLBACK, LOCAL_FALLBACK_AFTER, LOCAL_FALLBACK_REST_MS, LOCAL_TIMEOUT_MS } from './config.mjs';
 
 let _chunks = null;
 export function chunks() {
@@ -793,12 +793,12 @@ async function* anthropicRound(messages, offerTool, metrics, variants = validate
 }
 
 // Stream the assistant's answer token-by-token (async generator of text deltas).
-// Dispatches to the configured backend; the rest of the pipeline is identical.
-export async function* chatStream(messages) {
-    if (GEN_BACKEND === 'anthropic') { yield* anthropicStream(messages); return; }
+// Dispatches to the configured backend (or `backend`); the rest of the pipeline is identical.
+export async function* chatStream(messages, backend = GEN_BACKEND, numCtx = NUM_CTX) {
+    if (backend === 'anthropic') { yield* anthropicStream(messages); return; }
     const r = await fetch(`${OLLAMA}/api/chat`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: GEN_MODEL, think: THINK, stream: true, messages, keep_alive: KEEP_ALIVE, options: { num_ctx: NUM_CTX } }),
+        method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(LOCAL_TIMEOUT_MS),
+        body: JSON.stringify({ model: GEN_MODEL, think: THINK, stream: true, messages, keep_alive: KEEP_ALIVE, options: { num_ctx: numCtx } }),
     });
     if (!r.ok) throw new Error(`chat ${r.status}: ${await r.text()}`);
     for await (const line of streamLines(r.body)) {
@@ -809,6 +809,74 @@ export async function* chatStream(messages) {
 }
 
 async function collect(stream) { let s = ''; for await (const d of stream) s += d; return s; }
+
+// Conversation history by length: the newest entries while they fit in `tokens`, at most
+// `max` entries, but always the last 3 exchanges (Haiku's input cap still drops the
+// oldest when they do not fit beside the system prompt and question).
+const HAIKU_HISTORY_ENTRIES = 20, HAIKU_HISTORY_TOKENS = 6000;
+function recentHistory(history, max, tokens) {
+    const kept = [];
+    let used = 0;
+    for (let i = history.length - 1; i >= 0 && kept.length < max; i--) {
+        const t = tokenEstimate(history[i].content);
+        if (kept.length >= 6 && used + t > tokens) break;
+        kept.unshift(history[i]); used += t;
+    }
+    return kept;
+}
+
+// Local fallback prompt: the 4B model is slow and loses the reply language on long
+// prompts (12.7k tokens spilled out of the 8 GB GPU), so it gets shorter, fewer cards.
+// The conversation comes first: the last 3 exchanges always, older ones while the
+// conversation stays within LOCAL_HISTORY_TOKENS. Cards fill what is left of
+// LOCAL_NUM_CTX (at least one). A long conversation raises the context up to
+// LOCAL_MAX_CTX (slower, partly on the CPU) before the oldest entries are dropped.
+const LOCAL_CARD_CHARS = 3000, LOCAL_CONTEXT_CHARS = 12000, LOCAL_HISTORY_TOKENS = 4000,
+    LOCAL_NUM_CTX = 12000, LOCAL_MAX_CTX = 24000, LOCAL_OUTPUT_TOKENS = 2500;
+// Rough token count: ~3.5 ASCII characters per token, one token per other character.
+function tokenEstimate(text) {
+    let ascii = 0, other = 0;
+    for (const ch of String(text)) ch.charCodeAt(0) < 128 ? ascii++ : other++;
+    return Math.ceil(ascii / 3.5 + other);
+}
+function localPrompt(question, cards, history, pageName) {
+    const parts = cards.map(c => {
+        let text = c.text || '';
+        if (text.length > LOCAL_CARD_CHARS) text = text.slice(0, text.lastIndexOf('\n', LOCAL_CARD_CHARS) + 1 || LOCAL_CARD_CHARS);
+        return `[#${c.id}]\n${text}`;
+    });
+    // Same order as stats.mjs queryLanguage (kana before Hangul before Latin).
+    const replyIn = /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(question) ? 'Japanese'
+        : /\p{Script=Hangul}/u.test(question) ? 'Korean' : /[a-z]/i.test(question) && !/\p{Script=Han}/u.test(question) ? 'English' : null;
+    let turns = recentHistory(history, history.length, LOCAL_HISTORY_TOKENS);
+    const build = n => {
+        const messages = buildMessages(question, cards, turns, pageName, parts.slice(0, n).join('\n\n---\n\n'));
+        if (replyIn) {
+            messages[0].content += `\n\nReply in ${replyIn}.`;
+            messages.at(-1).content += `\n\nReply in ${replyIn}.`;
+        }
+        return messages;
+    };
+    const need = messages => messages.reduce((n, m) => n + tokenEstimate(m.content), 0) + LOCAL_OUTPUT_TOKENS;
+    const chars = n => parts.slice(0, n).reduce((a, p) => a + p.length, 0);
+    let n = Math.min(1, parts.length);
+    while (n < parts.length && chars(n + 1) <= LOCAL_CONTEXT_CHARS && need(build(n + 1)) <= LOCAL_NUM_CTX) n++;
+    let messages = build(n);
+    while (need(messages) > LOCAL_MAX_CTX && turns.length) { turns = turns.slice(1); messages = build(n); }
+    return { messages, numCtx: Math.min(LOCAL_MAX_CTX, Math.max(LOCAL_NUM_CTX, Math.ceil(need(messages) / 1024) * 1024)) };
+}
+
+// Haiku failures in a row, and until when Haiku is skipped after LOCAL_FALLBACK_AFTER of them.
+let haikuFailures = 0, haikuRestUntil = 0;
+function haikuResting() { return Date.now() < haikuRestUntil; }
+function noteHaiku(ok) {
+    haikuFailures = ok ? 0 : haikuFailures + 1;
+    if (!ok && LOCAL_FALLBACK_AFTER && haikuFailures >= LOCAL_FALLBACK_AFTER) {
+        haikuRestUntil = Date.now() + LOCAL_FALLBACK_REST_MS;
+        haikuFailures = 0;
+        console.warn(`Warning: Haiku failed ${LOCAL_FALLBACK_AFTER} times in a row; answering locally for ${LOCAL_FALLBACK_REST_MS / 1000}s`);
+    }
+}
 
 // --- Deterministic ground-truth check ---------------------------------------
 // The real symbol set, derived from the corpus itself (no extra file needed on
@@ -1073,7 +1141,8 @@ export async function* answerStream(question, history = [], page = null, pinned 
     let ttftMs = null;
     const variants = validateVariants(opts);
     const sketchMode = page === 'sketch';
-    const prepared = await prep(question, history, k, page, pinned, opts);
+    // Haiku sees up to 10 exchanges within HAIKU_HISTORY_TOKENS; the local fallback picks its own.
+    const prepared = await prep(question, recentHistory(history, HAIKU_HISTORY_ENTRIES, HAIKU_HISTORY_TOKENS), k, page, pinned, opts);
     let { retrieved, links, messages } = prepared;
     let info = prepared.info;
     const stats = { rounds: 1, queries: [question], retrievals: [info], haikuMs: 0, haikuCalls: 0 };
@@ -1091,9 +1160,26 @@ export async function* answerStream(question, history = [], page = null, pinned 
     // is still caught before any of it is shown.
     const MARK = '@@USED:';
     let full = '', shown = '', emitted = 0, cut = -1;
-    const generation = GEN_BACKEND === 'anthropic'
-        ? researchAnswer()
-        : chatStream(messages);
+    // Local fallback: `localFallback` names why this answer came from the local model.
+    const fallback = GEN_BACKEND === 'anthropic' && LOCAL_FALLBACK;
+    let backend = GEN_BACKEND, localFallback = null;
+    if (fallback && haikuResting()) { backend = 'ollama'; localFallback = 'resting'; }
+    // The configured local backend keeps the full prompt; the fallback gets a short one.
+    const local = fallback ? localPrompt(question, retrieved, history, prepared.pageName) : { messages: messages.map(m => ({ ...m })), numCtx: NUM_CTX };
+    const localMessages = local.messages, localCtx = local.numCtx;
+    async function* generate() {
+        if (backend !== 'anthropic') { yield* chatStream(localMessages, backend, localCtx); return; }
+        if (!fallback) { yield* researchAnswer(); return; }
+        try { yield* researchAnswer(); noteHaiku(true); return; }
+        catch (error) {
+            noteHaiku(false);
+            backend = 'ollama'; localFallback = error?.errorReason || 'error';
+            messages = localMessages;
+        }
+        yield { restart: true };
+        yield* chatStream(localMessages, backend, localCtx);
+    }
+    const generation = generate();
     // Bound (security): allow at most MAX_SEARCH_ROUNDS + 1 Haiku calls including correction and recovery. Overflow fails generation with calls reason and is counted.
     async function* callHaiku(input, offerTool) {
         if (stats.haikuCalls >= MAX_SEARCH_ROUNDS + 1) {
@@ -1242,6 +1328,12 @@ export async function* answerStream(question, history = [], page = null, pinned 
         for await (const d of generation) {
             if (d?.research) { yield { type: 'research', ...d.research }; continue; }
             if (d?.meta) { yield { type: 'meta', retrieved, links }; continue; }
+            if (d?.restart) {
+                // Drop whatever Haiku already showed; the local answer starts over.
+                if (shown) yield { type: 'replace', text: '' };
+                full = ''; shown = ''; emitted = 0; cut = -1; ttftMs = null;
+                continue;
+            }
             full += d;
             if (cut >= 0) continue;                  // already past the marker — swallow the rest
             const idx = full.indexOf(MARK);
@@ -1259,9 +1351,9 @@ export async function* answerStream(question, history = [], page = null, pinned 
         let { answer: text, reported } = splitUsed(full);
         const bad = findFabrications(text);
         let usedIds;
-        if (bad.size && (GEN_BACKEND !== 'anthropic' || stats.haikuCalls < MAX_SEARCH_ROUNDS + 1)) {
+        if (bad.size && (backend !== 'anthropic' || stats.haikuCalls < MAX_SEARCH_ROUNDS + 1)) {
             let correction = correctionMessages(messages, text, bad);
-            if (GEN_BACKEND === 'anthropic') {
+            if (backend === 'anthropic') {
                 // Only supplemental correction turns may shrink; retained native
                 // search history and previously supplied cards remain intact.
                 while (!fitsInput(correction, false, 0, variants)) {
@@ -1275,8 +1367,8 @@ export async function* answerStream(question, history = [], page = null, pinned 
                     extra.content = extra.content.slice(0, Math.floor(extra.content.length / 2));
                 }
             }
-            ({ answer: text, reported } = splitUsed(await collect(GEN_BACKEND === 'anthropic'
-                ? callHaiku(correction, false) : chatStream(correction))));
+            ({ answer: text, reported } = splitUsed(await collect(backend === 'anthropic'
+                ? callHaiku(correction, false) : chatStream(correction, backend, localCtx))));
             usedIds = usedIdsOf(reported, text, retrieved);
             text = resolveLinks(text, sketchMode);
             yield { type: 'replace', text };
@@ -1288,10 +1380,10 @@ export async function* answerStream(question, history = [], page = null, pinned 
             if (resolved !== shown.replace(/\s+$/, '')) { text = resolved; yield { type: 'replace', text }; }
             else text = resolved;
         }
-        yield { type: 'final', ...generationCounts(), text, corrected: bad.size > 0, usedIds, traces, ...stats, ...info, jevMs: stats.retrievals.reduce((n, r) => n + r.jevMs, 0), jevEstimatedTokens: stats.retrievals.reduce((n, r) => n + r.jevEstimatedTokens, 0) };
+        yield { type: 'final', ...generationCounts(), text, corrected: bad.size > 0, usedIds, traces, localFallback, ...stats, ...info, jevMs: stats.retrievals.reduce((n, r) => n + r.jevMs, 0), jevEstimatedTokens: stats.retrievals.reduce((n, r) => n + r.jevEstimatedTokens, 0) };
     } catch (error) {
         // Preserve completed/partial call usage even when later retrieval or packing fails.
-        Object.assign(error, generationCounts(), { rounds: stats.rounds });
+        Object.assign(error, generationCounts(), { rounds: stats.rounds, localFallback });
         throw error;
     }
 }

@@ -114,7 +114,8 @@ export async function* answerStream(...args) { calls.push(args); yield {type:'fi
     await test('character caps accept exact boundary and six recent turns', async () => {
         const { req, done } = request('/chat');
         req.emit('data', Buffer.from(JSON.stringify({question:'q'.repeat(8000), history:Array.from({length:7}, () => ({role:'user', content:'h'.repeat(8000)}))}))); req.emit('end');
-        assert.equal((await done).status, 200); assert.equal(calls.at(-1)[1].length, 6);
+        // The seventh (older) entry is kept for the local fallback; Haiku's six are checked in test-local-fallback.mjs.
+        assert.equal((await done).status, 200); assert.equal(calls.at(-1)[1].length, 7);
     });
     await test('body rejections keep the common schema without body text', () => {
         const rows = readFileSync(join(process.env.STATS_DIR, new Date().toISOString().slice(0, 10) + '.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).filter(r => r.errorReason === 'body');

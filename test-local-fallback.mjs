@@ -28,7 +28,7 @@ async function fixture(env, run) {
         writeFileSync(process.env.EMBEDDED, JSON.stringify(corpus));
         for (const name of ['rag.mjs', 'config.mjs', 'jev.mjs', 'mcp-core.mjs', 'server.mjs', 'stats.mjs', 'debug.mjs'])
             writeFileSync(join(dir, name), readFileSync(new URL(name, import.meta.url)));
-        let generate = () => new Response(text('Use [[drawCircle]] to draw a circle.') + stop);
+        let generate = () => new Response(text('Use [[drawCircle]] to draw a circle.') + stop), localDelay = 0;
         globalThis.fetch = async (url, opts) => {
             const body = JSON.parse(opts.body);
             if (url.endsWith('/api/embed')) return Response.json({ embeddings: [[1, 0]] });
@@ -36,6 +36,7 @@ async function fixture(env, run) {
                 return Response.json({ answers: { ...Object.fromEntries(body.state.cards.map(c => [c.card, { noul: .9 }])), exists: { noul: .9 } } });
             if (url.endsWith('/api/chat')) {
                 local.push(body);
+                if (localDelay) await new Promise(r => setTimeout(r, localDelay));
                 return new Response(['LOCAL answer: use ', '[[drawCircle]].'].map(c => JSON.stringify({ message: { content: c } }) + '\n').join('') + JSON.stringify({ done: true }) + '\n');
             }
             assert.equal(url, 'https://api.anthropic.com/v1/messages');
@@ -50,7 +51,7 @@ async function fixture(env, run) {
             server.emit('request', req, res); req.end(JSON.stringify({ question: 'How do I draw a circle?', history }));
         });
         const rows = () => readFileSync(join(dir, new Date().toISOString().slice(0, 10) + '.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-        await run({ chat, rows, haiku, local, generate: fn => { generate = fn; } });
+        await run({ chat, rows, haiku, local, generate: fn => { generate = fn; }, slowLocal: ms => { localDelay = ms; } });
     } finally {
         globalThis.fetch = savedFetch;
         for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
@@ -165,6 +166,54 @@ await fixture({}, async ({ chat, haiku, local, generate }) => {
     const events = await chat(withLong);
     assert.equal(events.at(-1)[0], 'done');
     assert.deepEqual(kept(local[2]), withLong.slice(-7).map(m => m.content));
+});
+
+// Failures a question can force stay errors: no local answer, no resting.
+await fixture({ LOCAL_FALLBACK_AFTER: '2' }, async ({ chat, rows, haiku, local, generate }) => {
+    const maxTokens = text('Very long answer ') + frame({ type: 'message_delta', delta: { stop_reason: 'max_tokens' } }) + stop;
+    generate(() => new Response(maxTokens));
+    for (let i = 0; i < 3; i++) assert.equal((await chat()).at(-1)[0], 'error');
+    assert.equal(local.length, 0);
+    assert.equal(rows().at(-1).errorReason, 'max_tokens');
+    generate(() => new Response(text('Use [[drawCircle]] to draw a circle.') + stop));
+    await chat();
+    assert.equal(haiku.length, 4, 'not resting');
+    assert.equal(rows().at(-1).localFallback, null);
+});
+
+// A timeout falls back only when no answer text was shown (a long answer can force it).
+await fixture({ HAIKU_TIMEOUT_MS: '200' }, async ({ chat, rows, local, generate }) => {
+    const hang = prefix => new Response(new ReadableStream({ start(c) { if (prefix) c.enqueue(new TextEncoder().encode(prefix)); } }));
+    generate(() => hang(text('A long answer that is already on the screen. ')));
+    assert.equal((await chat()).at(-1)[0], 'error');
+    assert.equal(local.length, 0);
+    generate(() => hang(''));
+    const events = await chat();
+    assert.equal(events.at(-1)[0], 'done');
+    assert.equal(local.length, 1);
+    assert.equal(rows().at(-1).localFallback, 'timeout');
+});
+
+// At most two local answers at once; the third gets the error, counted as busy.
+await fixture({}, async ({ chat, rows, local, generate, slowLocal }) => {
+    generate(() => new Response('', { status: 500 }));
+    slowLocal(300);
+    const results = await Promise.all([chat(), chat(), chat()]);
+    assert.deepEqual(results.map(e => e.at(-1)[0]).sort(), ['done', 'done', 'error']);
+    assert.equal(local.length, 2);
+    const busy = rows().filter(r => r.localFallback === 'busy');
+    assert.equal(busy.length, 1); assert.equal(busy[0].errorReason, 'http');
+    // Slots come back after use.
+    slowLocal(0);
+    assert.equal((await chat()).at(-1)[0], 'done');
+    assert.equal(local.length, 3);
+    // Three failures in a row: resting, where the same cap applies.
+    assert.equal(rows().at(-1).localFallback, 'resting');
+    slowLocal(300);
+    const resting = await Promise.all([chat(), chat(), chat()]);
+    assert.deepEqual(resting.map(e => e.at(-1)[0]).sort(), ['done', 'done', 'error']);
+    const restBusy = rows().filter(r => r.errorReason === 'local-busy');
+    assert.equal(restBusy.length, 1); assert.equal(restBusy[0].localFallback, 'busy');
 });
 
 // LOCAL_FALLBACK=0 keeps the old behavior: the error reaches the client.

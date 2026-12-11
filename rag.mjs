@@ -866,6 +866,17 @@ function localPrompt(question, cards, history, pageName) {
     return { messages, numCtx: Math.min(LOCAL_MAX_CTX, Math.max(LOCAL_NUM_CTX, Math.ceil(need(messages) / 1024) * 1024)) };
 }
 
+// Haiku failures that come from the service, not from what was asked: only these fall
+// back to the local model and count toward resting. A question can force the others
+// (max_tokens, oversize, tool limits, calls, input) and a long answer can run into the
+// timeout, so a timeout counts only when no answer text was shown yet.
+const SERVICE_FAILURES = new Set(['transport', 'http', 'redirect', 'upstream', 'incomplete', 'invalid']);
+const serviceFailure = (error, shown) => SERVICE_FAILURES.has(error?.errorReason) || (error?.errorReason === 'timeout' && !shown);
+// Bound (realtime): at most LOCAL_FALLBACK_SLOTS local fallback answers run at once (the GPU serves one at a
+// time; the rest would queue into LOCAL_TIMEOUT_MS). Overflow returns the error and is counted (localFallback 'busy').
+const LOCAL_FALLBACK_SLOTS = 2;
+let localRunning = 0;
+
 // Haiku failures in a row, and until when Haiku is skipped after LOCAL_FALLBACK_AFTER of them.
 let haikuFailures = 0, haikuRestUntil = 0;
 function haikuResting() { return Date.now() < haikuRestUntil; }
@@ -1162,21 +1173,36 @@ export async function* answerStream(question, history = [], page = null, pinned 
     let full = '', shown = '', emitted = 0, cut = -1;
     // Local fallback: `localFallback` names why this answer came from the local model.
     const fallback = GEN_BACKEND === 'anthropic' && LOCAL_FALLBACK;
-    let backend = GEN_BACKEND, localFallback = null;
-    if (fallback && haikuResting()) { backend = 'ollama'; localFallback = 'resting'; }
-    // The configured local backend keeps the full prompt; the fallback gets a short one.
-    const local = fallback ? localPrompt(question, retrieved, history, prepared.pageName) : { messages: messages.map(m => ({ ...m })), numCtx: NUM_CTX };
-    const localMessages = local.messages, localCtx = local.numCtx;
+    let backend = GEN_BACKEND, localFallback = null, localSlot = false;
+    let localMessages, localCtx = NUM_CTX;
+    // The configured local backend keeps the full prompt; the fallback gets a short one,
+    // built only when it is needed (prep's cards, before any Haiku search round).
+    const initialCards = retrieved;
+    const useLocal = reason => {
+        if (localRunning >= LOCAL_FALLBACK_SLOTS) return false;
+        localRunning++; localSlot = true;
+        backend = 'ollama'; localFallback = reason;
+        ({ messages: localMessages, numCtx: localCtx } = localPrompt(question, initialCards, history, prepared.pageName));
+        messages = localMessages;
+        return true;
+    };
     async function* generate() {
-        if (backend !== 'anthropic') { yield* chatStream(localMessages, backend, localCtx); return; }
+        if (backend !== 'anthropic') { yield* chatStream(messages, backend, localCtx); return; }
         if (!fallback) { yield* researchAnswer(); return; }
-        try { yield* researchAnswer(); noteHaiku(true); return; }
-        catch (error) {
-            noteHaiku(false);
-            backend = 'ollama'; localFallback = error?.errorReason || 'error';
-            messages = localMessages;
+        if (haikuResting()) {
+            if (!useLocal('resting')) {
+                localFallback = 'busy';
+                throw Object.assign(new Error('generation service error'), { errorReason: 'local-busy', errorClass: 'Error' });
+            }
+        } else {
+            try { yield* researchAnswer(); noteHaiku(true); return; }
+            catch (error) {
+                if (!serviceFailure(error, shown)) throw error;
+                noteHaiku(false);
+                if (!useLocal(error.errorReason)) { localFallback = 'busy'; throw error; }
+            }
+            yield { restart: true };
         }
-        yield { restart: true };
         yield* chatStream(localMessages, backend, localCtx);
     }
     const generation = generate();
@@ -1385,5 +1411,7 @@ export async function* answerStream(question, history = [], page = null, pinned 
         // Preserve completed/partial call usage even when later retrieval or packing fails.
         Object.assign(error, generationCounts(), { rounds: stats.rounds, localFallback });
         throw error;
+    } finally {
+        if (localSlot) { localSlot = false; localRunning--; }
     }
 }

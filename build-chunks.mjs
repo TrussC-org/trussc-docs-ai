@@ -83,6 +83,7 @@ const DOC_FILES = [
     [['ROADMAP.md'], 'Roadmap'],
     [['guides/MIGRATION_0_9.md'], 'Migrating to v0.9.0', { splitH4: true }],
     [['guides/DEBUGGING.md'], 'Debugging'],
+    [['guides/PROFILER.md'], 'Profiler'],
     [['RECIPES.md'], 'Recipes'],
 ];
 function chunkDocs(docsDir) {

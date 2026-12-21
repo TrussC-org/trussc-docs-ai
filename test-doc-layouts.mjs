@@ -27,6 +27,7 @@ const files = [
     ['ROADMAP.md', 'ROADMAP.md', 'doc:roadmap-usage'],
     ['guides/MIGRATION_0_9.md', 'guides/MIGRATION_0_9.md', 'doc:migrating-to-v0-9-0-usage'],
     ['guides/DEBUGGING.md', 'guides/DEBUGGING.md', 'doc:debugging-usage'],
+    ['guides/PROFILER.md', 'guides/PROFILER.md', 'doc:profiler-usage'],
     ['RECIPES.md', 'RECIPES.md', 'doc:recipes-usage'],
 ];
 function write(path, text = '## Usage\nUse this doc.\n### Details\nMore details.\n') {

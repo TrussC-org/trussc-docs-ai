@@ -12,6 +12,7 @@
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, existsSync, realpathSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { answerStream, retrieve, retrieveQueries, chunks, refLink, leanText, getByIds, retrievalInfo } from './rag.mjs';
 import { dispatch as mcpDispatch, searchResponse, searchInput } from './mcp-core.mjs';
 import { WIDGET_FILE, MAX_BODY_BYTES, STATS } from './config.mjs';
@@ -19,6 +20,10 @@ import { publicDebug } from './debug.mjs';
 import { logStat, pruneStats, createFeedbackRecorder, hashIp, hashNet, clientInfoValue, suggested, pipelineStat, requestClient, clientName, queryLanguage } from './stats.mjs';
 
 const PORT = process.env.PORT || 8788;
+// Listen address: unset listens on every interface; behind a local tunnel set 127.0.0.1.
+// Bound (configuration): an IP literal only, so a hostname can't widen what is bound.
+const LISTEN_HOST = process.env.LISTEN_HOST || undefined;
+if (LISTEN_HOST && !isIP(LISTEN_HOST)) throw new Error('LISTEN_HOST must be an IP address');
 const ALLOW_ORIGIN = process.env.ALLOW_ORIGIN || '*';
 const DEMO = fileURLToPath(new URL('./demo.html', import.meta.url));
 
@@ -322,4 +327,4 @@ function isEntryPoint() {
     try { return !!process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]); }
     catch { return false; }
 }
-if (isEntryPoint()) server.listen(PORT, () => console.log(`docs-chat → http://localhost:${PORT}  (${chunks().length} chunks, origin=${ALLOW_ORIGIN})`));
+if (isEntryPoint()) server.listen(PORT, LISTEN_HOST, () => console.log(`docs-chat → http://${LISTEN_HOST ? (isIP(LISTEN_HOST) === 6 ? `[${LISTEN_HOST}]` : LISTEN_HOST) : 'localhost'}:${PORT}  (${chunks().length} chunks, origin=${ALLOW_ORIGIN})`));

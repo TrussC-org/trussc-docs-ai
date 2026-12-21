@@ -6,7 +6,7 @@ import * as fs from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
-import { STATS, STATS_DIR, STATS_SALT, STATS_RETENTION_DAYS } from './config.mjs';
+import { STATS, STATS_DIR, STATS_SALT, STATS_RETENTION_DAYS, STATS_FILE_MODE } from './config.mjs';
 
 // Bound (maintenance destinations): only exact daily/monthly calendar filenames are eligible; feedback daily files require opt-in.
 export function statsFileDate(name, includeFeedback = false) {
@@ -185,7 +185,7 @@ function appendRow(name, row) {
     if (!statsFileDate(name, true)?.day) throw new Error('invalid stats day');
     const line = JSON.stringify(row) + '\n';
     const fd = openSync(join(STATS_DIR, name),
-      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, STATS_FILE_MODE);
     try {
       const bytes = Buffer.from(line);
       // One append per row; never retry a partial write as a separate append.

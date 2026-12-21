@@ -147,6 +147,11 @@ export const STATS_RETENTION_DAYS = Number(retention);
 if (/^\d+$/.exec(retention)?.[0] !== retention || !Number.isInteger(STATS_RETENTION_DAYS) || STATS_RETENTION_DAYS < 1 || STATS_RETENTION_DAYS > 3650) {
     throw new Error('STATS_RETENTION_DAYS must be an integer from 1 to 3650');
 }
+// Bound (configuration): daily stats files are created 0600; 640 lets the directory's group read
+// them (service user writes, operator reads). Any other value fails startup.
+const fileMode = process.env.STATS_FILE_MODE ?? '600';
+if (fileMode !== '600' && fileMode !== '640') throw new Error('STATS_FILE_MODE must be 600 or 640');
+export const STATS_FILE_MODE = parseInt(fileMode, 8);
 
 // Jev card selection. Credentials are read only from the service environment.
 function numberEnv(name, fallback, { integer = false } = {}) {
